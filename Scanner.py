@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import csv
+import math
 import time
 import socket
 import shutil
@@ -671,6 +672,509 @@ def confirm_scope(parent):
     return answer == wx.YES
 
 
+# ==================== WiFi 扫描 ====================
+
+_WIFI_SCAN_TIMEOUT = 30
+_WIFI_BAND_24 = '2.4 GHz'
+_WIFI_BAND_5 = '5 GHz'
+_WIFI_BAND_6 = '6 GHz'
+_WIFI_5G_TICKS = (32, 42, 54, 66, 78, 90, 112, 124, 136, 148, 160, 171)
+_WIFI_5G_ANCHORS = tuple((5000 + 5 * label, label) for label in _WIFI_5G_TICKS)
+_WIFI_COLORS = (
+    (43, 108, 176),
+    (128, 90, 213),
+    (56, 161, 105),
+    (221, 107, 32),
+    (229, 62, 62),
+    (49, 151, 149),
+    (159, 122, 234),
+    (214, 158, 46),
+    (66, 153, 225),
+    (72, 187, 120),
+    (237, 100, 166),
+    (113, 128, 150),
+)
+
+
+def _wifi_swatch(colour, size=14):
+    bitmap = wx.Bitmap(size, size)
+    dc = wx.MemoryDC(bitmap)
+    dc.SetBackground(wx.Brush(wx.Colour(255, 255, 255)))
+    dc.Clear()
+    gc = wx.GraphicsContext.Create(dc)
+    if gc is not None:
+        pen_colour = wx.Colour(colour[0], colour[1], colour[2])
+        gc.SetBrush(wx.Brush(pen_colour))
+        gc.SetPen(wx.Pen(pen_colour, 1))
+        gc.DrawRoundedRectangle(1, 1, size - 2, size - 2, 3)
+        del gc
+    dc.SelectObject(wx.NullBitmap)
+    return bitmap
+
+
+def _decode_console(data):
+    if isinstance(data, str):
+        return data
+    if not data:
+        return ''
+    if sys_type == 'Windows':
+        encodings = ('utf-8', 'gbk', 'mbcs', 'cp437')
+    else:
+        encodings = ('utf-8',)
+    for encoding in encodings:
+        try:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode('utf-8', errors='replace')
+
+
+def _run_cmd_text(cmd, timeout=_WIFI_SCAN_TIMEOUT):
+    proc = None
+    try:
+        proc = ProcUtil.popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL)
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode or 0, _decode_console(out), _decode_console(err)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.communicate()
+        except Exception:
+            pass
+        return -1, '', '命令超时'
+    except Exception as e:
+        return -1, '', str(e)
+
+
+def _dbm_from_percent(percent):
+    try:
+        value = float(percent)
+    except (TypeError, ValueError):
+        return -100
+    return max(-100, min(-10, int(round(value / 2.0 - 100))))
+
+
+def _percent_from_dbm(dbm):
+    return max(0, min(100, int(round((float(dbm) + 100) * 2))))
+
+
+def _wifi_band(freq):
+    try:
+        freq = int(freq)
+    except (TypeError, ValueError):
+        return ''
+    if 2400 <= freq < 2500:
+        return _WIFI_BAND_24
+    if 4900 <= freq < 5925:
+        return _WIFI_BAND_5
+    if 5925 <= freq < 7125:
+        return _WIFI_BAND_6
+    return ''
+
+
+def _wifi_freq_for(channel, band=''):
+    try:
+        channel = int(channel)
+    except (TypeError, ValueError):
+        return 0
+    if channel <= 0:
+        return 0
+    if band == _WIFI_BAND_6:
+        return 5950 + 5 * channel
+    if channel <= 14:
+        return 2484 if channel == 14 else 2407 + 5 * channel
+    return 5000 + 5 * channel
+
+
+def _wifi_channel_for(freq):
+    try:
+        freq = int(freq)
+    except (TypeError, ValueError):
+        return 0
+    if 2400 <= freq < 2500:
+        return 14 if freq >= 2480 else max(1, int(round((freq - 2407) / 5.0)))
+    if 4900 <= freq < 5925:
+        return max(1, int(round((freq - 5000) / 5.0)))
+    if 5925 <= freq < 7125:
+        return max(1, int(round((freq - 5950) / 5.0)))
+    return 0
+
+
+def _wifi_mac(text):
+    raw = re.sub(r'[^0-9a-fA-F]', '', text or '')
+    if len(raw) != 12:
+        return (text or '').strip()
+    return ':'.join(raw[i:i + 2] for i in range(0, 12, 2)).upper()
+
+
+def _wifi_entry(ssid, bssid='', signal=None, percent=None, channel=None,
+                freq=None, width=None, security='', in_use=False):
+    if signal is None:
+        signal = _dbm_from_percent(percent)
+    try:
+        signal = max(-100, min(-10, int(round(float(signal)))))
+    except (TypeError, ValueError):
+        signal = -100
+    try:
+        channel = int(channel) if channel else 0
+    except (TypeError, ValueError):
+        channel = 0
+    try:
+        freq = int(float(freq)) if freq else 0
+    except (TypeError, ValueError):
+        freq = 0
+    if not freq:
+        freq = _wifi_freq_for(channel)
+    band = _wifi_band(freq)
+    if not channel:
+        channel = _wifi_channel_for(freq)
+    if not band and channel <= 14:
+        band = _WIFI_BAND_24
+    if band == _WIFI_BAND_24 and channel == 14:
+        freq = 2484
+    try:
+        width = int(width or 20)
+    except (TypeError, ValueError):
+        width = 20
+    width = max(5, min(320, width))
+    ssid = (ssid or '').strip() or '(隐藏)'
+    security = (security or '').strip()
+    if security in ('', '--', '开放', 'Open'):
+        security = '开放'
+    return {
+        'ssid': ssid,
+        'bssid': _wifi_mac(bssid),
+        'signal': signal,
+        'percent': _percent_from_dbm(signal),
+        'channel': channel,
+        'freq': freq,
+        'band': band,
+        'width': width,
+        'security': security,
+        'in_use': bool(in_use),
+    }
+
+
+def _finalize_wifi(networks):
+    merged = {}
+    for net in networks:
+        key = net.get('bssid') or f"{net.get('ssid')}|{net.get('freq')}|{net.get('channel')}"
+        hit = merged.get(key)
+        if hit is None:
+            merged[key] = net
+            continue
+        if net.get('signal', -100) > hit.get('signal', -100):
+            hit['signal'] = net['signal']
+            hit['percent'] = net['percent']
+        for field in ('ssid', 'bssid', 'channel', 'freq', 'band', 'width', 'security'):
+            if not hit.get(field) and net.get(field):
+                hit[field] = net[field]
+        hit['in_use'] = hit.get('in_use') or net.get('in_use')
+    result = list(merged.values())
+    order = {_WIFI_BAND_24: 0, _WIFI_BAND_5: 1, _WIFI_BAND_6: 2}
+    result.sort(key=lambda item: (order.get(item.get('band'), 3),
+                                  -item.get('signal', -100),
+                                  item.get('channel') or 0))
+    for index, net in enumerate(result):
+        net['color'] = _WIFI_COLORS[index % len(_WIFI_COLORS)]
+    return result
+
+
+def _nmcli_split(line):
+    fields, buf, index = [], [], 0
+    while index < len(line):
+        char = line[index]
+        if char == '\\' and index + 1 < len(line):
+            buf.append(line[index + 1])
+            index += 2
+            continue
+        if char == ':':
+            fields.append(''.join(buf))
+            buf = []
+            index += 1
+            continue
+        buf.append(char)
+        index += 1
+    fields.append(''.join(buf))
+    return fields
+
+
+def _nmcli_wifi_scan():
+    cmd = ['nmcli', '-t', '-f', 'IN-USE,SSID,BSSID,SIGNAL,CHAN,FREQ,SECURITY',
+           'device', 'wifi', 'list', '--rescan', 'yes']
+    code, out, err = _run_cmd_text(cmd, timeout=_WIFI_SCAN_TIMEOUT)
+    if code != 0:
+        raise RuntimeError((err or out).strip() or f'nmcli 退出码 {code}')
+    networks = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        fields = _nmcli_split(line)
+        if len(fields) < 7:
+            continue
+        in_use, ssid, bssid, signal, channel, freq, security = fields[:7]
+        chan_match = re.search(r'\d+', channel)
+        freq_match = re.search(r'\d+', freq)
+        networks.append(_wifi_entry(
+            ssid, bssid, percent=signal,
+            channel=int(chan_match.group()) if chan_match else None,
+            freq=int(freq_match.group()) if freq_match else None,
+            security=security, in_use=in_use.strip() == '*'))
+    return networks
+
+
+def _wifi_ifaces():
+    names = []
+    base = '/sys/class/net'
+    try:
+        for name in os.listdir(base):
+            if os.path.isdir(os.path.join(base, name, 'wireless')) and name not in names:
+                names.append(name)
+    except Exception:
+        pass
+    if not names and shutil.which('iw'):
+        code, out, _ = _run_cmd_text(['iw', 'dev'], timeout=5)
+        for line in out.splitlines():
+            match = re.match(r'\s*Interface\s+(\S+)', line)
+            if match and match.group(1) not in names:
+                names.append(match.group(1))
+    return names
+
+
+def _iw_width(block):
+    widths = [int(value) for value in re.findall(r'channel width:\s*(\d+)\s*MHz', block)]
+    widths += [int(value) for value in re.findall(r'channel width:\s*\d+\s*\((\d+)\s*MHz\)', block)]
+    return max(widths) if widths else 20
+
+
+def _parse_iw_scan(out):
+    blocks = []
+    current = None
+    for line in out.splitlines():
+        match = re.match(r'^BSS\s+([0-9a-fA-F:]{17})', line)
+        if match:
+            current = (match.group(1), [])
+            blocks.append(current)
+            continue
+        if current is not None:
+            current[1].append(line)
+    networks = []
+    for bssid, lines in blocks:
+        block = '\n'.join(lines)
+        ssid_match = re.search(r'^\s*SSID:\s?(.*)$', block, re.M)
+        freq_match = re.search(r'^\s*freq:\s*([\d.]+)', block, re.M)
+        signal_match = re.search(r'^\s*signal:\s*(-?[\d.]+)\s*dBm', block, re.M)
+        chan_match = re.search(r'(?:DS Parameter set:\s*channel|primary channel:)\s*(\d+)', block)
+        if not chan_match:
+            chan_match = re.search(r'channel\s+(\d+)\s*\(', block)
+        security = '开放'
+        if 'RSN:' in block:
+            security = 'WPA2/WPA3' if 'SAE' in block else 'WPA2'
+        elif 'WPA:' in block:
+            security = 'WPA'
+        networks.append(_wifi_entry(
+            ssid_match.group(1).strip() if ssid_match else '',
+            bssid,
+            signal=float(signal_match.group(1)) if signal_match else None,
+            channel=int(chan_match.group(1)) if chan_match else None,
+            freq=int(float(freq_match.group(1))) if freq_match else None,
+            width=_iw_width(block), security=security))
+    return networks
+
+
+def _iw_wifi_scan(note):
+    ifaces = _wifi_ifaces()
+    if not ifaces:
+        note('未找到无线接口')
+        return []
+    for iface in ifaces:
+        code, out, err = _run_cmd_text(['iw', 'dev', iface, 'scan'], timeout=_WIFI_SCAN_TIMEOUT)
+        if code != 0:
+            text = (err or out).strip().replace('\n', ' ')
+            note(f'iw {iface} 扫描失败: {text[:120]}')
+            if 'permitted' in text.lower() or '权限' in text:
+                note('iw 扫描需要管理员权限，可“以管理员身份重启”后重试')
+            continue
+        networks = _parse_iw_scan(out)
+        if networks:
+            return networks
+    return []
+
+
+def _parse_iwlist_scan(out):
+    parts = re.split(r'Cell\s+\d+\s*-\s*Address:\s*([0-9A-Fa-f:]+)', out)
+    networks = []
+    for index in range(1, len(parts) - 1, 2):
+        bssid, block = parts[index], parts[index + 1]
+        ssid_match = re.search(r'ESSID:"(.*)"', block)
+        freq_match = re.search(r'Frequency:\s*([\d.]+)\s*GHz', block)
+        chan_match = re.search(r'\(Channel\s*(\d+)\)', block)
+        signal_match = re.search(r'Signal level[=:]\s*(-?\d+)\s*dBm', block)
+        percent_match = re.search(r'Signal level[=:]\s*(\d+)\s*/\s*100', block)
+        security = '开放'
+        if re.search(r'Encryption key:\s*on', block):
+            security = 'WPA2' if 'WPA2' in block or '802.11i' in block else 'WPA'
+        networks.append(_wifi_entry(
+            ssid_match.group(1) if ssid_match else '',
+            bssid,
+            signal=int(signal_match.group(1)) if signal_match else None,
+            percent=int(percent_match.group(1)) if percent_match else None,
+            channel=int(chan_match.group(1)) if chan_match else None,
+            freq=int(float(freq_match.group(1)) * 1000) if freq_match else None,
+            security=security))
+    return networks
+
+
+def _iwlist_wifi_scan(note):
+    ifaces = _wifi_ifaces()
+    if not ifaces:
+        note('未找到无线接口')
+        return []
+    for iface in ifaces:
+        code, out, err = _run_cmd_text(['iwlist', iface, 'scan'], timeout=_WIFI_SCAN_TIMEOUT)
+        if code != 0:
+            text = (err or out).strip().replace('\n', ' ')
+            note(f'iwlist {iface} 扫描失败: {text[:120]}')
+            if 'permission' in text.lower() or '权限' in text:
+                note('iwlist 扫描需要管理员权限，可“以管理员身份重启”后重试')
+            continue
+        networks = _parse_iwlist_scan(out)
+        if networks:
+            return networks
+    return []
+
+
+def _parse_netsh(out):
+    networks = []
+    ssid = ''
+    auth = ''
+    encrypt = ''
+    current = None
+    band = ''
+    channel = 0
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        match = re.match(r'SSID\s+\d+\s*:\s*(.*)$', line)
+        if match:
+            ssid = match.group(1).strip()
+            auth = ''
+            encrypt = ''
+            current = None
+            band = ''
+            channel = 0
+            continue
+        match = re.match(r'BSS(?:ID| ID)\s+\d+\s*:\s*([0-9a-fA-F:]{17})', line, re.I)
+        if match:
+            current = {
+                'ssid': ssid or '(隐藏)',
+                'bssid': match.group(1),
+                'auth': auth,
+                'encrypt': encrypt,
+                'band': band,
+                'channel': channel,
+            }
+            networks.append(current)
+            continue
+        if current is None:
+            match = re.match(r'(?:身份验证|Authentication)\s*:\s*(.*)$', line)
+            if match:
+                auth = match.group(1).strip()
+                continue
+            match = re.match(r'(?:加密|Encryption)\s*:\s*(.*)$', line)
+            if match:
+                encrypt = match.group(1).strip()
+                continue
+            continue
+        match = re.match(r'(?:信号|Signal)\s*:\s*(\d+)\s*%', line)
+        if match:
+            current['percent'] = int(match.group(1))
+            continue
+        match = re.match(r'(?:信道|Channel)\s*:\s*(\d+)', line)
+        if match:
+            current['channel'] = int(match.group(1))
+            channel = current['channel']
+            continue
+        match = re.match(r'(?:频带|Band)\s*:\s*([\d.]+)\s*GHz', line)
+        if match:
+            current['band'] = f"{match.group(1)} GHz"
+            band = current['band']
+            continue
+    result = []
+    for item in networks:
+        security = ' / '.join(value for value in (item['auth'], item['encrypt']) if value)
+        if not security or '开放' in security or 'Open' in security:
+            security = '开放'
+        result.append(_wifi_entry(
+            item['ssid'], item['bssid'], percent=item.get('percent'),
+            channel=item['channel'], security=security,
+            freq=_wifi_freq_for(item['channel'], item['band'])))
+    return result
+
+
+def _windows_wifi_scan():
+    code, out, err = _run_cmd_text(['netsh', 'wlan', 'show', 'networks', 'mode=bssid'])
+    if code != 0:
+        raise RuntimeError((err or out).strip() or f'netsh 退出码 {code}')
+    return _parse_netsh(out)
+
+
+def _linux_wifi_scan(note):
+    tools = [name for name in ('nmcli', 'iw', 'iwlist') if shutil.which(name)]
+    if not tools:
+        raise RuntimeError('未找到 nmcli、iw 或 iwlist，无法扫描 WiFi')
+    if 'nmcli' in tools:
+        try:
+            networks = _nmcli_wifi_scan()
+            if networks:
+                note(f'nmcli 扫描到 {len(networks)} 个网络')
+                return networks
+            note('nmcli 未返回网络')
+        except Exception as e:
+            note(f'nmcli 扫描失败: {e}')
+    if 'iw' in tools:
+        networks = _iw_wifi_scan(note)
+        if networks:
+            note(f'iw 扫描到 {len(networks)} 个网络')
+            return networks
+    if 'iwlist' in tools:
+        networks = _iwlist_wifi_scan(note)
+        if networks:
+            note(f'iwlist 扫描到 {len(networks)} 个网络')
+            return networks
+    return []
+
+
+def wifi_scan(log=None):
+    notes = []
+
+    def note(text):
+        notes.append(text)
+        if log:
+            log(text)
+
+    if sys_type == 'Windows':
+        networks = _windows_wifi_scan()
+    else:
+        networks = _linux_wifi_scan(note)
+    result = _finalize_wifi(networks)
+    if result:
+        count_24 = sum(1 for net in result if net.get('band') == _WIFI_BAND_24)
+        count_5 = sum(1 for net in result if net.get('band') == _WIFI_BAND_5)
+        count_6 = sum(1 for net in result if net.get('band') == _WIFI_BAND_6)
+        summary = f"共发现 {len(result)} 个 WiFi（2.4 GHz {count_24}，5 GHz {count_5}"
+        if count_6:
+            summary += f"，6 GHz {count_6}"
+        note(summary + "）")
+        if count_6:
+            note('6 GHz 网络仅显示在列表中，未绘制信道图')
+    elif sys_type != 'Windows':
+        note('未扫描到 WiFi 网络，确认无线网卡已启用且靠近路由器')
+    return result, notes
+
+
 # ==================== 公共控件 ====================
 
 class _ThinBar(wx.Panel):
@@ -903,8 +1407,8 @@ class _ScanPanel(wx.Panel):
         self.progress.SetRatio(self.done / self.total if self.total else 0)
         self.status.SetLabel(f"已停止 · {self.done}/{self.total}")
 
-    def _build_list(self, sizer):
-        self._list_ctrl = wx.ListCtrl(self, style=wx.LC_REPORT)
+    def _build_list(self, sizer, extra_style=0):
+        self._list_ctrl = wx.ListCtrl(self, style=wx.LC_REPORT | extra_style)
         self._list_ctrl.SetFont(self._font())
         sizer.Add(self._list_ctrl, 1, wx.ALL | wx.EXPAND, 10)
 
@@ -1024,6 +1528,288 @@ class _ScanPanel(wx.Panel):
         except Exception as e:
             logging.error(f"导出失败: {e}")
             wx.MessageBox(f"导出失败: {e}", "错误", wx.OK | wx.ICON_ERROR, self)
+
+
+# ==================== 信道图表 ====================
+
+class WifiChart(wx.Panel):
+    Y_TOP = -10
+    Y_BOTTOM = -100
+    PLOT_TOP = 32
+    PLOT_BOTTOM_PAD = 38
+    GAP = 22
+    LEFT = 26
+    RIGHT = 14
+    AXIS_LABEL_W = 32
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._networks = []
+        self._hits = []
+        self._selected = None
+        self._hover_net = None
+        self._hover_x = 0
+        self._hover_y = 0
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self.SetBackgroundColour(wx.Colour(255, 255, 255))
+        self.SetMinSize((-1, 230))
+        self.Bind(wx.EVT_PAINT, self._on_paint)
+        self.Bind(wx.EVT_SIZE, self._on_size)
+        self.Bind(wx.EVT_MOTION, self._on_motion)
+        self.Bind(wx.EVT_LEAVE_WINDOW, self._on_leave)
+
+    def SetNetworks(self, networks):
+        self._networks = list(networks or [])
+        self._hits = []
+        self._selected = None
+        self._hover_net = None
+        self.Refresh()
+
+    def SetSelected(self, net):
+        if net is self._selected:
+            return
+        self._selected = net
+        self._hover_net = None
+        self.Refresh()
+
+    def _on_size(self, event):
+        self.Refresh()
+        event.Skip()
+
+    def _on_motion(self, event):
+        position = event.GetPosition()
+        hit = None
+        for x0, y0, x1, y1, net in reversed(self._hits):
+            if x0 <= position.x <= x1 and y0 <= position.y <= y1:
+                hit = net
+                break
+        moved = abs(position.x - self._hover_x) + abs(position.y - self._hover_y)
+        if hit is not self._hover_net or (hit is not None and moved > 6):
+            self._hover_net = hit
+            self._hover_x = position.x
+            self._hover_y = position.y
+            self.Refresh()
+        event.Skip()
+
+    def _on_leave(self, event):
+        if self._hover_net is not None:
+            self._hover_net = None
+            self.Refresh()
+        event.Skip()
+
+    def _font(self, size, bold=False):
+        font = wx.Font(self.GetFont())
+        font.SetPointSize(size)
+        font.SetWeight(wx.FONTWEIGHT_BOLD if bold else wx.FONTWEIGHT_NORMAL)
+        return font
+
+    def _on_paint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        dc.SetBackground(wx.Brush(self.GetBackgroundColour()))
+        dc.Clear()
+        gc = wx.GraphicsContext.Create(dc)
+        if gc is None:
+            return
+        width, height = self.GetClientSize()
+        self._render(gc, width, height)
+
+    def _render(self, gc, width, height):
+        self._hits = []
+        if gc is None or width < 160 or height < 100:
+            return
+        top = self.PLOT_TOP
+        bottom = max(top + 40, height - self.PLOT_BOTTOM_PAD)
+        usable = width - self.LEFT - self.RIGHT - self.GAP
+        left_span = usable * 0.32
+        right_span = usable - left_span
+        left_plot_w = left_span - self.AXIS_LABEL_W
+        right_plot_w = right_span - self.AXIS_LABEL_W
+        if left_plot_w < 60 or right_plot_w < 60:
+            return
+        left_chart = self.LEFT
+        right_chart = self.LEFT + left_span + self.GAP
+        left_plot = left_chart + self.AXIS_LABEL_W
+        right_plot = right_chart + self.AXIS_LABEL_W
+        tick_font = self._font(8)
+        title_font = self._font(10, True)
+        axis_font = self._font(8)
+
+        self._draw_axes(gc, left_chart, left_plot, left_plot_w, top, bottom,
+                        _WIFI_BAND_24, tick_font, title_font, axis_font)
+        self._draw_axes(gc, right_chart, right_plot, right_plot_w, top, bottom,
+                        _WIFI_BAND_5, tick_font, title_font, axis_font)
+        self._draw_shapes(gc, left_plot, left_plot_w, top, bottom, _WIFI_BAND_24)
+        self._draw_shapes(gc, right_plot, right_plot_w, top, bottom, _WIFI_BAND_5)
+        self._draw_dbm(gc, (top + bottom) / 2.0, axis_font)
+        if self._selected is not None:
+            gc.SetFont(self._font(8), wx.Colour(160, 165, 175))
+            text = '仅显示选中网络'
+            tw, th = gc.GetTextExtent(text)
+            gc.DrawText(text, width - self.RIGHT - tw, 6)
+        if self._selected is not None and self._selected.get('band') == _WIFI_BAND_6:
+            gc.SetFont(self._font(10), wx.Colour(160, 165, 175))
+            text = '6 GHz 网络仅在列表中显示'
+            tw, th = gc.GetTextExtent(text)
+            gc.DrawText(text, (width - tw) / 2.0, (top + bottom) / 2.0 - th / 2.0)
+        elif not self._networks:
+            gc.SetFont(self._font(10), wx.Colour(160, 165, 175))
+            text = '扫描后在此显示 WiFi 信道占用'
+            tw, th = gc.GetTextExtent(text)
+            gc.DrawText(text, (width - tw) / 2.0, (top + bottom) / 2.0 - th / 2.0)
+        if self._hover_net is not None:
+            self._draw_tooltip(gc, width, height)
+
+    def _draw_tooltip(self, gc, width, height):
+        net = self._hover_net
+        title = str(net.get('ssid') or '(隐藏)')
+        detail = (f"{net.get('signal')} dBm · 信道 {net.get('channel')} · "
+                  f"{net.get('band')} · {net.get('width')} MHz")
+        title_font = self._font(9, True)
+        detail_font = self._font(8)
+        padding = 8
+        gap = 2
+        gc.SetFont(title_font, wx.Colour(255, 255, 255))
+        title_w, title_h = gc.GetTextExtent(title)
+        gc.SetFont(detail_font, wx.Colour(220, 224, 230))
+        detail_w, detail_h = gc.GetTextExtent(detail)
+        box_w = max(title_w, detail_w) + padding * 2
+        box_h = title_h + detail_h + gap + padding * 2
+        max_x = max(4.0, width - box_w - 4)
+        x = min(max(self._hover_x + 14, 4.0), max_x)
+        y = self._hover_y - box_h - 12
+        if y < 4:
+            y = self._hover_y + 18
+        max_y = max(4.0, height - box_h - 4)
+        y = min(max(y, 4.0), max_y)
+        gc.SetBrush(wx.Brush(wx.Colour(43, 49, 58, 238)))
+        gc.SetPen(wx.Pen(wx.Colour(43, 49, 58, 238), 1))
+        path = gc.CreatePath()
+        path.AddRoundedRectangle(x, y, box_w, box_h, 6)
+        gc.DrawPath(path)
+        gc.SetFont(title_font, wx.Colour(255, 255, 255))
+        gc.DrawText(title, x + padding, y + padding)
+        gc.SetFont(detail_font, wx.Colour(220, 224, 230))
+        gc.DrawText(detail, x + padding, y + padding + title_h + gap)
+
+    def _y_for(self, dbm, top, bottom):
+        ratio = (self.Y_TOP - dbm) / float(self.Y_TOP - self.Y_BOTTOM)
+        return top + ratio * (bottom - top)
+
+    def _draw_axes(self, gc, chart_left, plot_left, plot_w, top, bottom,
+                   band, tick_font, title_font, axis_font):
+        grid_pen = wx.Pen(wx.Colour(236, 238, 242), 1)
+        label_colour = wx.Colour(120, 126, 136)
+        gc.SetFont(title_font, wx.Colour(70, 75, 85))
+        gc.DrawText('2.4 GHz' if band == _WIFI_BAND_24 else '5 GHz', chart_left, 4)
+        for value in range(self.Y_TOP, self.Y_BOTTOM - 1, -10):
+            y = self._y_for(value, top, bottom)
+            gc.SetPen(grid_pen)
+            gc.StrokeLine(plot_left, y, plot_left + plot_w, y)
+            text = str(value)
+            gc.SetFont(tick_font, label_colour)
+            tw, th = gc.GetTextExtent(text)
+            gc.DrawText(text, plot_left - 6 - tw, y - th / 2.0)
+        if band == _WIFI_BAND_24:
+            ticks = [(channel, plot_left + (channel / 14.0) * plot_w)
+                     for channel in range(0, 15)]
+        else:
+            ticks = []
+            count = len(_WIFI_5G_TICKS)
+            for index, label in enumerate(_WIFI_5G_TICKS):
+                x = plot_left + (index / float(count - 1)) * plot_w
+                ticks.append((label, x))
+        for label, x in ticks:
+            gc.SetPen(grid_pen)
+            gc.StrokeLine(x, top, x, bottom)
+            text = str(label)
+            gc.SetFont(tick_font, label_colour)
+            tw, th = gc.GetTextExtent(text)
+            text_x = min(max(x - tw / 2.0, plot_left), plot_left + plot_w - tw)
+            gc.DrawText(text, text_x, bottom + 4)
+        gc.SetFont(axis_font, label_colour)
+        text = '信道'
+        tw, th = gc.GetTextExtent(text)
+        gc.DrawText(text, plot_left + (plot_w - tw) / 2.0, bottom + 20)
+
+    def _draw_shapes(self, gc, plot_left, plot_w, top, bottom, band):
+        items = [net for net in self._networks if net.get('band') == band]
+        if self._selected is not None:
+            items = [net for net in items if net is self._selected]
+        shapes = []
+        for net in items:
+            if band == _WIFI_BAND_24:
+                channel = net.get('channel') or 0
+                center = plot_left + (channel / 14.0) * plot_w
+                span = (net.get('width') or 20) / 5.0 / 14.0 * plot_w
+                x0 = max(plot_left, center - span / 2.0)
+                x1 = min(plot_left + plot_w, center + span / 2.0)
+            else:
+                freq = net.get('freq') or 0
+                if not freq:
+                    continue
+                half = (net.get('width') or 20) / 2.0
+                center = self._x5(freq, plot_left, plot_w)
+                x0 = max(plot_left, self._x5(freq - half, plot_left, plot_w))
+                x1 = min(plot_left + plot_w, self._x5(freq + half, plot_left, plot_w))
+            if x1 - x0 < 2:
+                x0 = max(plot_left, center - 1)
+                x1 = min(plot_left + plot_w, center + 1)
+            if x1 - x0 < 1:
+                continue
+            signal = max(self.Y_BOTTOM, min(self.Y_TOP, net.get('signal', self.Y_BOTTOM)))
+            y_top = self._y_for(signal, top, bottom)
+            if bottom - y_top < 3:
+                continue
+            area = (x1 - x0) * (bottom - y_top)
+            shapes.append((area, net, x0, x1, y_top))
+
+        def layer(item):
+            area, net, _, _, _ = item
+            if net is self._selected:
+                return 2, -area
+            if net.get('in_use'):
+                return 1, -area
+            return 0, -area
+
+        shapes.sort(key=layer)
+        for area, net, x0, x1, y_top in shapes:
+            radius = min(8.0, (x1 - x0) / 3.0, (bottom - y_top) / 2.0)
+            colour = net.get('color') or _WIFI_COLORS[0]
+            path = gc.CreatePath()
+            path.AddRoundedRectangle(x0, y_top, x1 - x0, bottom - y_top, radius)
+            alpha = 64 if net is self._selected else 46
+            gc.SetBrush(wx.Brush(wx.Colour(colour[0], colour[1], colour[2], alpha)))
+            width = 2 if net.get('in_use') or net is self._selected else 1
+            gc.SetPen(wx.Pen(wx.Colour(colour[0], colour[1], colour[2], 220), width))
+            gc.DrawPath(path)
+            self._hits.append((x0, y_top, x1, bottom, net))
+
+    def _x5(self, freq, plot_left, plot_w):
+        anchors = _WIFI_5G_ANCHORS
+        count = len(anchors)
+        if freq <= anchors[0][0]:
+            return plot_left
+        for index in range(1, count):
+            left_freq, _ = anchors[index - 1]
+            right_freq, _ = anchors[index]
+            if freq <= right_freq:
+                left_x = plot_left + ((index - 1) / float(count - 1)) * plot_w
+                right_x = plot_left + (index / float(count - 1)) * plot_w
+                ratio = (freq - left_freq) / float(right_freq - left_freq)
+                return left_x + ratio * (right_x - left_x)
+        return plot_left + plot_w
+
+    def _draw_dbm(self, gc, center_y, font):
+        gc.SetFont(font, wx.Colour(120, 126, 136))
+        gc.PushState()
+        try:
+            gc.Translate(12, center_y)
+            gc.Rotate(-math.pi / 2)
+            text = 'dBm'
+            tw, th = gc.GetTextExtent(text)
+            gc.DrawText(text, -tw / 2.0, -th / 2.0)
+        finally:
+            gc.PopState()
 
 
 # ==================== 主机发现 ====================
@@ -1586,6 +2372,265 @@ def _top_ports(count):
     return result
 
 
+# ==================== WiFi 详情面板 ====================
+
+class WifiDetailPanel(wx.Panel):
+    FIELDS = (
+        ('BSSID', 'bssid'),
+        ('信号', 'signal'),
+        ('信道', 'channel'),
+        ('频率', 'freq'),
+        ('频段', 'band'),
+        ('带宽', 'width'),
+        ('加密', 'security'),
+        ('连接', 'in_use'),
+    )
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.SetBackgroundColour(wx.Colour(255, 255, 255))
+        self.SetMinSize((250, -1))
+        vbox = wx.BoxSizer(wx.VERTICAL)
+
+        title = wx.StaticText(self, label="网络详情")
+        title.SetFont(self._font(10, True))
+        vbox.Add(title, 0, wx.LEFT | wx.TOP, 10)
+
+        header = wx.BoxSizer(wx.HORIZONTAL)
+        self.swatch = wx.StaticBitmap(self, bitmap=_wifi_swatch((180, 185, 192)))
+        header.Add(self.swatch, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.ssid = wx.StaticText(self, label="未选择网络")
+        self.ssid.SetFont(self._font(10, True))
+        header.Add(self.ssid, 1, wx.ALIGN_CENTER_VERTICAL)
+        vbox.Add(header, 0, wx.EXPAND | wx.ALL, 10)
+
+        self.grid = wx.FlexGridSizer(cols=2, vgap=6, hgap=8)
+        self.values = {}
+        for label_text, field in self.FIELDS:
+            label = wx.StaticText(self, label=label_text)
+            label.SetFont(self._font(9))
+            label.SetForegroundColour(wx.Colour(120, 126, 136))
+            value = wx.StaticText(self, label="—")
+            value.SetFont(self._font(9))
+            self.values[field] = value
+            self.grid.Add(label, 0, wx.ALIGN_TOP)
+            self.grid.Add(value, 1, wx.EXPAND)
+        self.grid.AddGrowableCol(1, 1)
+        vbox.Add(self.grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        vbox.AddStretchSpacer(1)
+        self.SetSizer(vbox)
+        self.SetNetwork(None)
+
+    def _font(self, size, bold=False):
+        font = wx.Font(self.GetFont())
+        font.SetPointSize(size)
+        font.SetWeight(wx.FONTWEIGHT_BOLD if bold else wx.FONTWEIGHT_NORMAL)
+        return font
+
+    def SetNetwork(self, net):
+        if net is None:
+            self.swatch.SetBitmap(_wifi_swatch((180, 185, 192)))
+            self.ssid.SetLabel("未选择网络")
+            self.ssid.Wrap(205)
+            for value in self.values.values():
+                value.SetLabel("—")
+            self.Layout()
+            return
+        colour = net.get('color') or (113, 128, 150)
+        self.swatch.SetBitmap(_wifi_swatch(colour))
+        self.ssid.SetLabel(str(net.get('ssid') or '(隐藏)'))
+        self.ssid.Wrap(205)
+        signal = net.get('signal')
+        percent = net.get('percent')
+        self.values['bssid'].SetLabel(net.get('bssid') or '—')
+        self.values['signal'].SetLabel(f"{signal} dBm ({percent}%)")
+        self.values['channel'].SetLabel(str(net.get('channel') or '—'))
+        self.values['freq'].SetLabel(f"{net.get('freq')} MHz" if net.get('freq') else '—')
+        self.values['band'].SetLabel(net.get('band') or '—')
+        self.values['width'].SetLabel(f"{net.get('width')} MHz" if net.get('width') else '—')
+        self.values['security'].SetLabel(net.get('security') or '开放')
+        self.values['security'].Wrap(170)
+        self.values['in_use'].SetLabel('是' if net.get('in_use') else '否')
+        self.Layout()
+
+
+# ==================== WiFi 扫描面板 ====================
+
+class WifiScanPanel(_ScanPanel):
+    KEY_FIELDS = 2
+    EXPORT_NAME = "wifi.csv"
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        vbox = wx.BoxSizer(wx.VERTICAL)
+
+        bar = self._toolbar(vbox)
+        self.start_btn = self._icon_btn('run.png', "扫描", "扫描周围 WiFi 网络")
+        self.stop_btn = self._icon_btn('stop.png', "停止", "停止扫描")
+        self.stop_btn.Enable(False)
+        bar.Add(self.start_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        bar.Add(self.stop_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        hint = self._label(self, "扫描WiFi")
+        bar.Add(hint, 1, wx.ALIGN_CENTER_VERTICAL)
+        more_btn = self._more_btn()
+        bar.Add(more_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        self._status_row(vbox)
+
+        list_box = wx.BoxSizer(wx.VERTICAL)
+        self._build_list(list_box, wx.LC_SINGLE_SEL)
+        vbox.Add(list_box, 3, wx.EXPAND)
+        for col, (name, width) in enumerate((
+                ("SSID", 195), ("BSSID", 160), ("信号(dBm)", 85),
+                ("强度", 65), ("信道", 65), ("频段", 80),
+                ("带宽", 80), ("加密", 150), ("连接", 55))):
+            self._list_ctrl.InsertColumn(col, name, width=width)
+        self._row_colors = {}
+        self._networks_by_key = {}
+        self._color_images = wx.ImageList(14, 14, True)
+        self._color_lookup = {}
+        for index, colour in enumerate(_WIFI_COLORS):
+            self._color_images.Add(_wifi_swatch(colour))
+            self._color_lookup[colour] = index
+        self._list_ctrl.SetImageList(self._color_images, wx.IMAGE_LIST_SMALL)
+
+        bottom = wx.BoxSizer(wx.HORIZONTAL)
+        self.chart = WifiChart(self)
+        bottom.Add(self.chart, 1, wx.EXPAND | wx.ALL, 10)
+        bottom.Add(wx.StaticLine(self, style=wx.LI_VERTICAL), 0,
+                   wx.EXPAND | wx.TOP | wx.BOTTOM, 12)
+        self.detail = WifiDetailPanel(self)
+        bottom.Add(self.detail, 0, wx.EXPAND | wx.TOP | wx.BOTTOM | wx.RIGHT, 10)
+        vbox.Add(bottom, 2, wx.EXPAND)
+
+        self._log_pane(vbox)
+        self.SetSizer(vbox)
+
+        menu = wx.Menu()
+        self._menu_item(menu, "导出 CSV", self._on_export)
+        self._menu_item(menu, "清空结果", self._on_clear)
+        if sys_type != 'Windows':
+            menu.AppendSeparator()
+            self._menu_item(menu, "以管理员身份重启", self._on_elevate)
+        more_btn.Bind(wx.EVT_BUTTON, lambda event: self.PopupMenu(menu))
+
+        self.start_btn.Bind(wx.EVT_BUTTON, self._on_start)
+        self.stop_btn.Bind(wx.EVT_BUTTON, self._on_stop)
+        self._list_ctrl.Bind(wx.EVT_LIST_ITEM_RIGHT_CLICK, self._on_copy)
+        self._list_ctrl.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_selection)
+        self._list_ctrl.Bind(wx.EVT_LIST_ITEM_DESELECTED, self._on_selection)
+
+    def _on_elevate(self, event):
+        try:
+            import Window as _Window
+            _Window.restart_as_elevated()
+        except Exception as e:
+            logging.error(f"提权重启失败: {e}")
+            self.log(f"提权重启失败: {e}")
+
+    def _on_clear(self, event):
+        super()._on_clear(event)
+        self.chart.SetNetworks([])
+        self.detail.SetNetwork(None)
+
+    def _list_clear(self):
+        self._row_colors = {}
+        self._networks_by_key = {}
+        super()._list_clear()
+
+    def _on_selection(self, event):
+        wx.CallAfter(self._sync_selection)
+        event.Skip()
+
+    def _sync_selection(self):
+        row = self._list_ctrl.GetFirstSelected()
+        net = None
+        if row >= 0:
+            key = ':'.join((self._list_ctrl.GetItemText(row, 0),
+                            self._list_ctrl.GetItemText(row, 1)))
+            net = self._networks_by_key.get(key)
+        self.chart.SetSelected(net)
+        self.detail.SetNetwork(net)
+
+    def _flush_rows(self):
+        super()._flush_rows()
+        if not self._row_colors or not self._list_ctrl:
+            return
+        self._list_ctrl.Freeze()
+        try:
+            for key, colour in self._row_colors.items():
+                index = self._row_index.get(key)
+                image = self._color_lookup.get(colour)
+                if index is not None and image is not None:
+                    self._list_ctrl.SetItemImage(index, image)
+        finally:
+            self._list_ctrl.Thaw()
+
+    def _row_key(self, net):
+        return ':'.join((str(net.get('ssid') or '(隐藏)'),
+                         str(net.get('bssid') or '')))
+
+    def _wifi_row(self, net):
+        return (
+            net.get('ssid') or '(隐藏)',
+            net.get('bssid') or '',
+            str(net.get('signal', '')),
+            f"{net.get('percent', 0)}%",
+            str(net.get('channel') or ''),
+            net.get('band') or '',
+            f"{net.get('width') or 20} MHz",
+            net.get('security') or '开放',
+            '是' if net.get('in_use') else '',
+        )
+
+    def _run(self):
+        self._list_clear()
+        self.chart.SetNetworks([])
+        self.detail.SetNetwork(None)
+        self.progress.SetRatio(0)
+        self.status.SetLabel("正在扫描 WiFi...")
+        self.log("开始扫描 WiFi 网络")
+        threading.Thread(target=self._scan_thread, daemon=True).start()
+
+    def _scan_thread(self):
+        started = time.time()
+        try:
+            networks, notes = wifi_scan()
+            error = ''
+        except Exception as e:
+            networks, notes, error = [], [], str(e)
+        wx.CallAfter(self._scan_done, networks, notes, error, time.time() - started)
+
+    def _scan_done(self, networks, notes, error, elapsed):
+        if self._stop_watch is not None:
+            self._stop_watch.Stop()
+            self._stop_watch = None
+        stopped = self.stopping.is_set()
+        self.done = self.total = len(networks)
+        self.found = len(networks)
+        self.progress.SetRatio(1 if networks else 0)
+        self.chart.SetSelected(None)
+        self.detail.SetNetwork(None)
+        self._networks_by_key = {}
+        if error:
+            self.log(f"扫描失败: {error}")
+            self.status.SetLabel("扫描失败")
+        elif not networks:
+            self.status.SetLabel(f"未发现网络 · {elapsed:.1f} 秒")
+        else:
+            self._networks_by_key = {self._row_key(net): net for net in networks}
+            self._row_colors = {self._row_key(net): net.get('color') for net in networks}
+            self._queue_rows([self._wifi_row(net) for net in networks])
+            self._flush_rows()
+            self.chart.SetNetworks(networks)
+            suffix = "已停止" if stopped else "完成"
+            self.status.SetLabel(f"{suffix} · {len(networks)} 个网络 · {elapsed:.1f} 秒")
+        for text in notes:
+            self.log(text)
+        self._set_running(False)
+        self._flush_rows()
+
+
 # ==================== 页面注册 ====================
 
 HOST_TITLE = "主机发现"
@@ -1598,13 +2643,15 @@ class ScanPage(wx.Panel):
 
 
 def create_containers(book):
-    return ScanPage(book), ScanPage(book)
+    return ScanPage(book), ScanPage(book), ScanPage(book)
 
 
-def build_panels(host_container, port_container):
+def build_panels(host_container, port_container, wifi_container):
     host_panel = HostDiscoveryPanel(host_container)
     port_panel = PortScanPanel(port_container)
-    for container, panel in ((host_container, host_panel), (port_container, port_panel)):
+    wifi_panel = WifiScanPanel(wifi_container)
+    for container, panel in ((host_container, host_panel), (port_container, port_panel),
+                             (wifi_container, wifi_panel)):
         sizer = wx.BoxSizer(wx.VERTICAL)
         sizer.Add(panel, 1, wx.EXPAND)
         container.SetSizer(sizer)
@@ -1650,4 +2697,4 @@ def build_panels(host_container, port_container):
     host_panel.send_to_ports_cb = send_to_ports
     port_panel.send_to_hosts_cb = send_to_hosts
     host_panel.bind_book = bind
-    return host_panel, port_panel
+    return host_panel, port_panel, wifi_panel

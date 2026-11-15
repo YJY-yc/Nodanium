@@ -2,7 +2,7 @@
 # This file is licensed under the MIT License.
 # SPDX-License-Identifier: MIT
 import logging
-vision = "4.0.1.3"
+vision = "4.0.2.0"
 logging.info('窗口模块启动')
 import wx
 import os
@@ -1276,10 +1276,11 @@ def Window(silence=False):
     panel15 = wx.Panel(listbook)
     panel18 = wx.Panel(listbook)
     if Scanner is not None:
-        panel16, panel17 = Scanner.create_containers(listbook)
+        panel16, panel17, panel19 = Scanner.create_containers(listbook)
     else:
         panel16 = wx.Panel(listbook)
         panel17 = wx.Panel(listbook)
+        panel19 = wx.Panel(listbook)
     panel0.SetBackgroundColour(wx.Colour(255, 255, 255))
 
 
@@ -1298,6 +1299,7 @@ def Window(silence=False):
     panel15.SetBackgroundColour(wx.Colour(255, 255, 255))
     panel16.SetBackgroundColour(wx.Colour(255, 255, 255))
     panel17.SetBackgroundColour(wx.Colour(255, 255, 255))
+    panel19.SetBackgroundColour(wx.Colour(255, 255, 255))
 
 
     listbook.AddPage(panel0, "主页", imageId=_icon_id('icons/home.png'))
@@ -1321,6 +1323,7 @@ def Window(silence=False):
         try:
             listbook.AddSubPage(panel16, "主机发现", imageId=_icon_id('icons/scan_host.png'))
             listbook.AddSubPage(panel17, "端口扫描", imageId=_icon_id('icons/scan_port.png'))
+            listbook.AddSubPage(panel19, "WiFi扫描", imageId=_icon_id('icons/scan_wifi.png'))
         except Exception as e:
             print(f"扫描面板加载失败: {e}")
             logging.error(f"扫描面板加载失败: {e}")
@@ -1418,7 +1421,7 @@ def Window(silence=False):
     NetworkTraffic.create_panel(panel14)
     if Scanner is not None:
         try:
-            host_panel, port_panel = Scanner.build_panels(panel16, panel17)
+            host_panel, port_panel, wifi_panel = Scanner.build_panels(panel16, panel17, panel19)
             host_panel.bind_book(listbook, "扫描")
         except Exception as e:
             print(f"扫描面板初始化失败: {e}")

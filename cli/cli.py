@@ -8,7 +8,7 @@ import argparse
 from . import ansi, i18n
 from .ansi import Ansi, paint
 
-VERSION = "4.0.1.3"
+VERSION = "4.0.2.0"
 
 
 class _Formatter(argparse.RawDescriptionHelpFormatter):
