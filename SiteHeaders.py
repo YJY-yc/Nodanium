@@ -162,6 +162,9 @@ def _matches(pattern, host, host_root):
     pattern = (pattern or "").strip().lower()
     if not pattern:
         return False
+    parts = [p.strip() for p in pattern.split(",") if p.strip()]
+    if len(parts) > 1:
+        return any(_matches(p, host, host_root) for p in parts)
 
     p = _strip_port(pattern)
     if not p:
@@ -176,6 +179,8 @@ def _matches(pattern, host, host_root):
     p_norm = p_base[4:] if p_base.startswith('www.') else p_base
 
     if _has_magic(p):
+        if p.startswith("*.") and _fnmatch_like(p[2:], host_base):
+            return True
         return _fnmatch_like(p, host_base)
 
     if p == host or p == host_root or p == host_base:

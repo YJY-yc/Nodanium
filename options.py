@@ -32,6 +32,9 @@ config = {
     'bt_use_service': True,
     'bt_seed_time': 0,
     'bt_seed_ratio': 1.0,
+    'scan_auto_start': True,
+    'scan_host_network': '',
+    'scan_wifi_auto': True,
 }
 
 LABEL_W = 150
@@ -1088,6 +1091,28 @@ def options(event):
     autostart_sizer.Add(autostart_check, 0, wx.ALL, 8)
     config_sizer.Add(autostart_sizer, 0, wx.EXPAND | wx.ALL, 8)
 
+    # ========================== 扫描设置 ==========================
+    scan_box = wx.StaticBox(config_panel, label="扫描设置")
+    scan_sizer = wx.StaticBoxSizer(scan_box, wx.VERTICAL)
+
+    scan_auto_start_ctrl = wx.CheckBox(config_panel, label="启动后自动扫描主机发现与 WiFi")
+    scan_auto_start_ctrl.SetValue(config.get('scan_auto_start', True))
+    scan_sizer.Add(scan_auto_start_ctrl, 0, wx.ALL, 8)
+
+    scan_host_network_ctrl = wx.CheckBox(config_panel, label="自动扫描使用本机默认网段")
+    scan_host_network_ctrl.SetValue(not config.get('scan_host_network', '').strip())
+    scan_sizer.Add(scan_host_network_ctrl, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+    scan_tip = wx.StaticText(config_panel, label="取消勾选后使用主机发现页当前填写的网段；\n"
+                                              "自动扫描在后台执行，完成后直接显示结果与图表。")
+    scan_tip.SetForegroundColour(wx.Colour(130, 130, 130))
+    scan_sizer.Add(scan_tip, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+    scan_wifi_auto_ctrl = wx.CheckBox(config_panel, label="自动扫描 WiFi（需要无线网卡）")
+    scan_wifi_auto_ctrl.SetValue(config.get('scan_wifi_auto', True))
+    scan_sizer.Add(scan_wifi_auto_ctrl, 0, wx.ALL, 8)
+    config_sizer.Add(scan_sizer, 0, wx.EXPAND | wx.ALL, 8)
+
     # --- 文件关联
     filetype_box = wx.StaticBox(config_panel, label="文件关联")
     filetype_sizer = wx.StaticBoxSizer(filetype_box, wx.VERTICAL)
@@ -1362,6 +1387,9 @@ def options(event):
             config['bt_seed_ratio'] = round(float(bt_seed_ratio_ctrl.GetValue()), 1)
         except Exception:
             config['bt_seed_ratio'] = 1.0
+        config['scan_auto_start'] = scan_auto_start_ctrl.GetValue()
+        config['scan_host_network'] = '' if scan_host_network_ctrl.GetValue() else 'current'
+        config['scan_wifi_auto'] = scan_wifi_auto_ctrl.GetValue()
 
         if 'share_path' in config:
             config['share_path'] = config.get('share_path', '')

@@ -17,6 +17,9 @@ DEFAULTS = {
     "dl_cache_mb": 32,
     "dl_disable_ssl": False,
     "dl_speed_unit": "MB/s",
+    "scan_auto_start": True,
+    "scan_host_network": "",
+    "scan_wifi_auto": True,
 }
 
 SPEED_UNITS = ("MB/s", "MiB/s", "Mbps")

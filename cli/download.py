@@ -576,13 +576,29 @@ def run_download(args, resume_path: str = "") -> int:
         return 3
 
     target_path = os.path.join(save_path, filename)
-    disk_ok, disk_free, disk_required = core.check_disk_space(
-        target_path, ctx.file_total_size, core.get_existing_file_size(target_path))
-    if not disk_ok:
+    disk_info = core.evaluate_disk_space(target_path, core.disk_space_needed_bytes(
+        ctx.file_total_size, ctx.total_downloaded))
+    if disk_info["level"] != "ok":
+        notice = core.format_disk_space_notice(
+            disk_info["level"], disk_info["free"], disk_info["required"],
+            target_path, f"文件 {filename}")
         sync.restore(_wx)
-        print(paint(i18n.t("error.disk_space", free=_fmt_size(disk_free),
-                           need=_fmt_size(disk_required)), Ansi.RED))
-        return 4
+        if disk_info["level"] == "stop":
+            print(paint(notice, Ansi.RED))
+            print("  " + paint(i18n.t("error.disk_space", free=_fmt_size(disk_info["free"]),
+                                       need=_fmt_size(disk_info["required"])), Ansi.RED))
+            if not sys.stdin.isatty():
+                return 4
+            try:
+                ans = input(paint(i18n.t("info.disk_space_continue"), Ansi.YELLOW) + " [y/N]: ")
+            except (EOFError, KeyboardInterrupt):
+                return 4
+            if ans.strip().lower() not in ("y", "yes"):
+                return 4
+        else:
+            print(paint(notice, Ansi.YELLOW))
+        sync.install(_wx)
+        print()
 
     chunks = len(ctx.chunk_task_list)
     record_uuid = _history_start(url, filename, save_path, ctx.file_total_size)

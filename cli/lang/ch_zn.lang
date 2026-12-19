@@ -118,6 +118,7 @@ curl_missing_hint = 安装命令: sudo apt install curl
 http_status = 服务器返回 HTTP {status}，链接可能已失效或需要 Cookie/请求头
 curl_probe_failed = curl 探测失败
 disk_space = 磁盘空间不足：需要 {need}，可用 {free}，请清理磁盘或更换保存目录
+disk_space_continue = 目标位置空间不足，继续下载可能导致中断。是否强制继续？
 
 [tui]
 home_title = Nodanium TUI 主菜单

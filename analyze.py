@@ -1456,6 +1456,7 @@ def on_analyze_button(url_l, headers=None, timeout=5, code=True):
 def _show_analyze_result(result, url_l, headers, code):
     result_window = wx.Frame(None, title="网页分析结果", size=(980, 640))
     result_window.SetMinSize((760, 480))
+    result_window.crawl_link_target = True
     notebook = wx.Notebook(result_window)
 
     info_panel = wx.Panel(notebook)
@@ -1887,10 +1888,27 @@ def _show_analyze_result(result, url_l, headers, code):
                     fn,
                     chunk_size=chunk_bytes
                 )
+                if any(u.lower().split("?")[0].endswith(".m4s") for u in urls):
+                    try:
+                        import CrawlFfmpeg
+                        CrawlFfmpeg.start_watcher(os.path.join(download_dir, fn), expected=len(urls), timeout=3600)
+                    except Exception:
+                        pass
             except Exception as e:
                 wx.MessageBox(f"启动批量下载失败: {str(e)}", "错误", wx.OK | wx.ICON_ERROR)
         else:
             dlg.Destroy()
+
+    def add_crawl_links(urls):
+        added = 0
+        for u in urls or []:
+            if u and add_link_item(u, 1):
+                added += 1
+        refresh_link_list()
+        result_window.SetStatusText(f"已添加 {added} 条爬虫链接")
+        return added
+
+    result_window.add_crawl_links = add_crawl_links
 
     link_list_ctrl.Bind(wx.EVT_LIST_ITEM_ACTIVATED, on_list_activated)
     select_all_btn.Bind(wx.EVT_BUTTON, on_select_all)

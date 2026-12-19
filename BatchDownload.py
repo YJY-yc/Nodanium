@@ -54,6 +54,108 @@ def safe_ui_call(func, *args, **kwargs):
     except Exception:
         pass
 
+# -------------------------- 批量空间检测 --------------------------
+DISK_SPACE_RATIO_WARN = 200
+DISK_SPACE_RATIO_STOP = 100
+DISK_SPACE_PROBE_WORKERS = 8
+DISK_SPACE_PROBE_TIMEOUT = (10, 20)
+
+
+def _fmt_size_bytes(num):
+    try:
+        import NewDownloadCore as _core
+        return _core.fmt_disk_size(int(num))
+    except Exception:
+        try:
+            return f"{float(num) / 1024 / 1024:.2f}MiB"
+        except Exception:
+            return "--"
+
+
+def probe_remote_size(url, headers=None):
+    try:
+        resp = requests.head(url, headers=headers or {}, allow_redirects=True,
+                             verify=False, timeout=DISK_SPACE_PROBE_TIMEOUT)
+        try:
+            size = int(resp.headers.get("content-length") or 0)
+            if size <= 0 and resp.status_code < 400:
+                with requests.get(url, headers=headers or {}, stream=True,
+                                  allow_redirects=True, verify=False,
+                                  timeout=DISK_SPACE_PROBE_TIMEOUT) as get_resp:
+                    size = int(get_resp.headers.get("content-length") or 0)
+            return max(size, 0)
+        finally:
+            resp.close()
+    except Exception as e:
+        print(f"探测文件大小失败: {url} 错误: {e}")
+        return 0
+
+
+def probe_batch_sizes(items):
+    def _one(item):
+        url = item.get("url", "")
+        return url, probe_remote_size(url, item.get("headers"))
+
+    sizes = {}
+    if not items:
+        return sizes
+    with ThreadPoolExecutor(max_workers=min(DISK_SPACE_PROBE_WORKERS, max(1, len(items)))) as executor:
+        for url, size in executor.map(_one, items):
+            sizes[url] = size
+    return sizes
+
+
+def describe_batch_disk_space(path, sizes, names=None):
+    probe = path
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    free = shutil.disk_usage(probe or os.getcwd()).free
+    names = list(names or [])
+    sizes = list(sizes or [])
+    known = [int(s) for s in sizes if s and int(s) > 0]
+    unknown = len(sizes) - len(known)
+    required = sum(known)
+    ratio = (free / required * 100) if required > 0 else 10000.0
+    level = "ok"
+    if ratio < DISK_SPACE_RATIO_STOP:
+        level = "stop"
+    elif ratio < DISK_SPACE_RATIO_WARN:
+        level = "warn"
+    lines = []
+    line = f"目标位置空间不足：可用空间 {_fmt_size_bytes(free)}，不足批次总大小 {_fmt_size_bytes(required)} 的 200%" \
+        if level == "warn" else \
+        f"目标位置空间不足：可用空间 {_fmt_size_bytes(free)} 小于批次总大小 {_fmt_size_bytes(required)}"
+    if level != "ok":
+        lines.append(line)
+    lines.append(f"保存目录：{path}")
+    lines.append(f"批次文件数：{len(sizes)}（已探测 {len(known)}，未探测 {unknown}）")
+    lines.append(f"批次总大小：{_fmt_size_bytes(required)}")
+    lines.append(f"可用空间：{_fmt_size_bytes(free)}")
+    lines.append(f"可用空间占批次总大小：{ratio:.0f}%（提示阈值 {DISK_SPACE_RATIO_WARN}%，警告阈值 {DISK_SPACE_RATIO_STOP}%）")
+    if level == "stop":
+        lines.append("继续可能因空间耗尽而中断，建议清理磁盘或更换保存目录。")
+    elif level == "warn":
+        lines.append("建议预留更多空间，避免下载过程中写满分区。")
+    return {"level": level, "free": free, "required": required, "ratio": ratio,
+            "known": len(known), "unknown": unknown, "text": "\n".join(lines)}
+
+
+def ask_batch_disk_space_ui(summary):
+    level = summary.get("level")
+    if level == "stop":
+        ret = wx.MessageBox(summary["text"], "空间不足警告",
+                            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING)
+        return ret == wx.YES
+    if level == "warn":
+        ret = wx.MessageBox(summary["text"], "空间不足提示",
+                            wx.YES_NO | wx.YES_DEFAULT | wx.ICON_INFORMATION)
+        return ret == wx.YES
+    return True
+
+
 def create_download_window(parent, urls, thread_count, main_site, download_dir, folder_name, list_ctrl=None, image_list=None, chunk_size=1024*1024):
    
     folder_path = os.path.join(download_dir, folder_name)
@@ -119,7 +221,10 @@ def on_stop(window):
     global stop_download
     stop_download = True
     wx.MessageBox("下载已停止", "提示", wx.OK|wx.ICON_INFORMATION)
-    window.Close()
+    try:
+        window.Close()
+    except Exception:
+        pass
 def create_download_app():
     app = wx.App(False)
     frame = wx.Frame(None, title="批量下载", size=(600, 500))
@@ -303,6 +408,14 @@ def start_download(urls, thread_count, gauge, remaining_label, undownloaded_list
 
     if main_site and not main_site.endswith('/'):
         main_site += '/'
+
+    if not precheck_batch_disk_space(download_items, main_site, download_dir):
+        safe_ui_call(gauge.Hide)
+        safe_ui_call(remaining_label.Hide)
+        safe_ui_call(undownloaded_list.Show)
+        safe_ui_call(window.Layout)
+        return
+
 
     safe_ui_call(undownloaded_list.Set, urls)
     
@@ -504,6 +617,91 @@ def start_download(urls, thread_count, gauge, remaining_label, undownloaded_list
     safe_ui_call(undownloaded_list.Show)
     safe_ui_call(undownloaded_list.SetFocus)
     safe_ui_call(window.Layout)
+    safe_ui_call(_close_batch_window, window)
+
+def _close_batch_window(window):
+    try:
+        if window is None or not window or window.IsBeingDeleted():
+            return
+        window.Close()
+    except Exception:
+        pass
+
+def precheck_batch_disk_space(download_items, main_site, download_dir):
+    probe_items = []
+    for item in download_items:
+        current_url = item.get("url", "")
+        if main_site and current_url and not current_url.startswith("http"):
+            current_url = main_site + current_url
+        probe_items.append({"url": current_url, "headers": _resolve_item_headers(current_url, item)})
+    sizes_map = probe_batch_sizes(probe_items)
+    names = [os.path.basename(urlparse(i["url"]).path) or i["url"] for i in probe_items]
+    summary = describe_batch_disk_space(download_dir, [sizes_map.get(i["url"], 0) for i in probe_items], names)
+    if summary["level"] == "ok":
+        return True
+    if wx.GetApp() is None:
+        print(f"[空间检测] {summary['text']}")
+        return True
+    result = {"ok": False}
+    done = threading.Event()
+
+    def _ask():
+        try:
+            result["ok"] = ask_batch_disk_space_ui(summary)
+        finally:
+            done.set()
+
+    wx.CallAfter(_ask)
+    done.wait()
+    return bool(result["ok"])
+
+
+def _resolve_item_headers(url, item):
+    headers = dict(item.get("headers") or {}) if isinstance(item, dict) else {}
+    try:
+        import SiteHeaders
+        headers = SiteHeaders.resolve_headers(url, item.get("filename", ""), "", headers)
+    except Exception:
+        pass
+    return headers
+
+
+def _ask_ui_confirm(msg, title, style):
+    result = {"ok": False}
+    done = threading.Event()
+
+    def _ask():
+        try:
+            result["ok"] = wx.MessageBox(msg, title, style) == wx.YES
+        finally:
+            done.set()
+
+    wx.CallAfter(_ask)
+    done.wait()
+    return bool(result["ok"])
+
+
+def _confirm_file_disk_space(local_path, filename, total_size):
+    if not total_size or total_size <= 0:
+        return True
+    try:
+        free = shutil.disk_usage(os.path.dirname(local_path) or os.getcwd()).free
+    except Exception:
+        return True
+    ratio = free / total_size * 100
+    if ratio >= DISK_SPACE_RATIO_WARN:
+        return True
+    text = (f"目标位置空间不足：可用空间 {_fmt_size_bytes(free)}，"
+            f"占文件 {filename} 大小的 {ratio:.0f}%\n"
+            f"保存目录：{os.path.dirname(local_path)}")
+    if wx.GetApp() is None:
+        print(f"[空间检测] {text}")
+        return ratio >= DISK_SPACE_RATIO_STOP
+    if ratio < DISK_SPACE_RATIO_STOP:
+        return _ask_ui_confirm(text + "\n继续可能因空间耗尽而中断，建议清理磁盘或更换保存目录。",
+                               "空间不足警告", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING)
+    return _ask_ui_confirm(text + "\n建议预留更多空间，避免写满分区。",
+                           "空间不足提示", wx.YES_NO | wx.YES_DEFAULT | wx.ICON_INFORMATION)
 
 
 def download_file(url, download_dir, add_single_record=True, filename="", chunk_size=1024*8):
@@ -546,6 +744,9 @@ def download_file(url, download_dir, add_single_record=True, filename="", chunk_
             from urllib.parse import unquote
             filename = unquote(filename)
         local_path = os.path.join(download_dir, filename)
+        if not _confirm_file_disk_space(local_path, filename,
+                                        int(response.headers.get("content-length") or 0)):
+            return False
         
         with open(local_path, 'wb') as f:
             for chunk in response.iter_content(chunk_size=chunk_size):

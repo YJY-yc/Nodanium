@@ -1431,6 +1431,20 @@ def Window(silence=False):
     logging.info('插件已完成加载')
 
 
+    try:
+        import CrawlPanel
+        crawl_panel = wx.Panel(listbook)
+        crawl_panel.SetBackgroundColour(wx.Colour(255, 255, 255))
+        listbook.AddPage(crawl_panel, "爬虫", imageId=_icon_id('icons/analyse.png'))
+        crawl_ui = CrawlPanel.create_crawl_panel(crawl_panel, frame)
+        _cs = wx.BoxSizer(wx.VERTICAL)
+        _cs.Add(crawl_ui, 1, wx.EXPAND)
+        crawl_panel.SetSizer(_cs)
+        crawl_panel.Layout()
+    except Exception as e:
+        print(f"爬虫面板加载失败: {e}")
+        logging.error(f"爬虫面板加载失败: {e}")
+
     listbook.AddPage(panel4, "关于...", imageId=_icon_id('icons/path_to_icon4.png'))
 
     panel3_sizer = wx.BoxSizer(wx.VERTICAL)

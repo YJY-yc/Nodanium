@@ -118,6 +118,7 @@ curl_missing_hint = Install it with: sudo apt install curl
 http_status = Server returned HTTP {status}; the link may be expired or require Cookie/headers
 curl_probe_failed = curl probe failed
 disk_space = Not enough disk space: need {need}, available {free}. Free up space or change the save directory
+disk_space_continue = Target location is low on space; the download may fail. Force continue?
 
 [tui]
 home_title = Nodanium TUI Home

@@ -21,7 +21,7 @@ import urllib3
 import ssl
 from queue import Queue
 from dataclasses import dataclass
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Tuple, Optional, Any, Iterable
 
 # 网络警告屏蔽
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -175,6 +175,7 @@ class DownloadCtx:
     disk_space_error: str = ""
     disk_lock: Optional[threading.Lock] = None
     last_disk_check_ts: float = 0.0
+    disk_space_warning: str = ""
 
 # -------------------------- curl 兜底后端（绕 TLS 指纹封锁） --------------------------
 CURL_PROBE_TIMEOUT = 8
@@ -418,6 +419,19 @@ class DiskSpaceError(OSError):
 DISK_SPACE_MARGIN_MIN = 64 * 1024 * 1024
 DISK_SPACE_MARGIN_PCT = 2
 DISK_SPACE_CHECK_INTERVAL = 1.0
+DISK_SPACE_RATIO_WARN = 200
+DISK_SPACE_RATIO_STOP = 100
+DISK_SPACE_ITEM_FILE = "文件"
+
+
+def fmt_disk_size(num: int) -> str:
+    size = float(max(0, int(num)))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.2f}{unit}"
+        size /= 1024
+    return f"{size:.2f}TiB"
+DISK_SPACE_ITEM_BATCH = "批量任务"
 
 
 def get_disk_free_bytes(path: str) -> int:
@@ -446,6 +460,27 @@ def check_disk_space(path: str, needed_bytes: int, current_bytes: int = 0) -> Tu
     return free >= required + margin, free, required
 
 
+def evaluate_disk_space(path: str, required_bytes: int, free_bytes: Optional[int] = None) -> Dict[str, Any]:
+    required = max(0, int(required_bytes))
+    if free_bytes is None:
+        free_bytes = get_disk_free_bytes(path)
+    free = max(0, int(free_bytes))
+    ratio = (free / required * 100) if required > 0 else 10000.0
+    level = "ok"
+    if ratio < DISK_SPACE_RATIO_STOP:
+        level = "stop"
+    elif ratio < DISK_SPACE_RATIO_WARN:
+        level = "warn"
+    return {"level": level, "free": free, "required": required,
+            "ratio": ratio, "path": path or ""}
+
+
+def disk_space_needed_bytes(file_total_size: int, downloaded: int = 0) -> int:
+    total = max(0, int(file_total_size))
+    margin = max(DISK_SPACE_MARGIN_MIN, int(total * DISK_SPACE_MARGIN_PCT / 100))
+    return max(0, total - max(0, int(downloaded))) + margin
+
+
 def format_disk_space_error(free: int, required: int, path: str) -> str:
     margin = max(DISK_SPACE_MARGIN_MIN, int(required * DISK_SPACE_MARGIN_PCT / 100))
     return (
@@ -454,6 +489,79 @@ def format_disk_space_error(free: int, required: int, path: str) -> str:
         f"可用空间：{free / 1024 / 1024:.2f}MiB\n"
         f"请清理磁盘或更换保存目录后重试。"
     )
+
+
+def format_disk_space_notice(level: str, free: int, required: int, path: str, item: str = "") -> str:
+    free_text = fmt_disk_size(free)
+    need_text = fmt_disk_size(required)
+    ratio = (free / required * 100) if required > 0 else 10000.0
+    if level == "stop":
+        head = f"目标位置空间不足：可用空间 {free_text} 小于下载大小 {need_text}"
+        tail = "继续可能因空间耗尽而中断，建议清理磁盘或更换保存目录。"
+    elif level == "warn":
+        head = f"目标位置空间紧张：可用空间 {free_text}，不足下载大小 {need_text} 的 200%"
+        tail = "建议预留更多空间，避免下载过程中写满分区。"
+    else:
+        return ""
+    parts = [head]
+    if item:
+        parts.append(f"检测对象：{item}")
+    parts.append(f"保存目录：{os.path.dirname(path) or path}")
+    parts.append(f"可用空间占下载大小：{ratio:.0f}%（提示阈值 {DISK_SPACE_RATIO_WARN}%，警告阈值 {DISK_SPACE_RATIO_STOP}%）")
+    parts.append(tail)
+    return "\n".join(parts)
+
+
+def is_wx_main_thread() -> bool:
+    app = wx.GetApp()
+    if app is None:
+        return False
+    return threading.current_thread() is threading.main_thread()
+
+
+def _ui_confirm(msg: str, title: str, style: int) -> bool:
+    if wx.GetApp() is None:
+        print(f"[{title}] {msg}")
+        return style & wx.YES_DEFAULT != 0
+    return wx.MessageBox(msg, title, style) == wx.YES
+
+
+def ask_disk_space_ui(level: str, free: int, required: int, path: str, item: str = "") -> bool:
+    msg = format_disk_space_notice(level, free, required, path, item)
+    if level == "stop":
+        return _ui_confirm(msg, "空间不足警告", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING)
+    if level == "warn":
+        return _ui_confirm(msg, "空间不足提示", wx.YES_NO | wx.YES_DEFAULT | wx.ICON_INFORMATION)
+    return True
+
+
+def confirm_disk_space(ctx: Optional[DownloadCtx], path: str, file_total_size: int,
+                       downloaded: int = 0, item: str = "") -> bool:
+    required = disk_space_needed_bytes(file_total_size, downloaded)
+    info = evaluate_disk_space(path, required)
+    level = info["level"]
+    if level == "ok":
+        return True
+    if getattr(ctx, "ui_frame", None) is None or not is_wx_main_thread():
+        msg = format_disk_space_notice(level, info["free"], required, path, item)
+        if ctx is not None:
+            ui_push_log(ctx, msg)
+            ui_push_global_status(ctx, "目标位置空间不足，下载已取消" if level == "stop" else "目标位置空间紧张")
+        else:
+            print(f"[空间不足] {msg}")
+        return level != "stop"
+    return ask_disk_space_ui(level, info["free"], required, path, item)
+
+
+def check_batch_disk_space_ui(path: str, sizes: Iterable[int], names: Optional[Iterable[str]] = None) -> bool:
+    try:
+        from BatchDownload import describe_batch_disk_space, ask_batch_disk_space_ui
+    except Exception:
+        return True
+    summary = describe_batch_disk_space(path, list(sizes), list(names or []))
+    if summary.get("level") not in ("warn", "stop"):
+        return True
+    return ask_batch_disk_space_ui(summary)
 
 
 def _watch_disk_space(ctx: DownloadCtx) -> None:
@@ -891,16 +999,17 @@ def schedule_download_task(ctx: DownloadCtx) -> None:
     target_full_path = os.path.join(ctx.save_path, ctx.filename)
     has_resume_data = sum(t.downloaded for t in ctx.chunk_task_list) > 0
     
+    if not confirm_disk_space(ctx, target_full_path, ctx.file_total_size,
+                              0, f"{DISK_SPACE_ITEM_FILE} {ctx.filename}"):
+        ok, free, required = check_disk_space(target_full_path, ctx.file_total_size, 0)
+        ctx.disk_space_error = format_disk_space_error(free, required, target_full_path)
+        ui_push_global_status(ctx, "目标位置空间不足，下载已取消")
+        if ctx.uuid:
+            update_download_record_by_uuid(ctx.uuid, status="失败：磁盘空间不足", file_size=0)
+        if ctx.completion_callback:
+            wx.CallAfter(ctx.completion_callback, False, 0, ctx.uuid)
+        return
     if not has_resume_data:
-        ok, free, required = check_disk_space(target_full_path, ctx.file_total_size, get_existing_file_size(target_full_path))
-        if not ok:
-            ctx.disk_space_error = format_disk_space_error(free, required, target_full_path)
-            ui_push_global_status(ctx, "磁盘空间不足，下载已中止")
-            ui_push_log(ctx, ctx.disk_space_error)
-            _ui_fail_warning(ctx, ctx.disk_space_error)
-            if ctx.completion_callback:
-                wx.CallAfter(ctx.completion_callback, False, 0, ctx.uuid)
-            return
         ctx.last_disk_check_ts = time.time()
     
     try:
@@ -1185,6 +1294,7 @@ def init_download_context(
     ctx.use_curl = False
     ctx.active_curl_procs = set()
     ctx.disk_space_error = ""
+    ctx.disk_space_warning = ""
     ctx.disk_lock = threading.Lock()
     ctx.last_disk_check_ts = 0.0
     register_context(ctx)
@@ -1348,6 +1458,18 @@ def fetch_file_size_and_setup_chunks(ctx: DownloadCtx):
     else:
         ctx.chunk_task_list = split_file_chunks(ctx.file_total_size, ctx.jobs, ctx.chunk_size)
     ctx.total_downloaded = sum(t.downloaded for t in ctx.chunk_task_list)
+    if ctx.file_total_size > 0 and getattr(ctx, "ui_frame", None) is None:
+        item = f"{DISK_SPACE_ITEM_FILE} {ctx.filename}"
+        if not confirm_disk_space(ctx, os.path.join(ctx.save_path, ctx.filename),
+                                  ctx.file_total_size, ctx.total_downloaded, item):
+            ctx.stop_event.set()
+            return
+        info = evaluate_disk_space(os.path.join(ctx.save_path, ctx.filename),
+                                   disk_space_needed_bytes(ctx.file_total_size, ctx.total_downloaded))
+        if info["level"] == "warn":
+            ctx.disk_space_warning = format_disk_space_notice(
+                "warn", info["free"], info["required"],
+                os.path.join(ctx.save_path, ctx.filename), item)
 
 # -------------------------- 下载完成弹窗UI --------------------------
 def _open_local_file(path):

@@ -24,6 +24,7 @@ import Adminchecker
 sys_type = platform.system()
 
 _MAX_HOSTS = 65536
+_MAX_AUTO_HOSTS = 1024
 _MAX_CONNECTS = 200000
 _PING_WORKERS = 64
 _PING_WORKERS_MAX = 256
@@ -106,6 +107,34 @@ def local_networks():
         logging.warning(f"枚举本机网段失败: {e}")
     candidates.sort(key=lambda c: (c['virtual'], not c['up'], c['network']))
     return candidates
+
+
+def _config():
+    try:
+        import AppConfig
+        return AppConfig.load()
+    except Exception as e:
+        logging.warning(f"读取扫描设置失败: {e}")
+        return {}
+
+
+def default_network():
+    nets = local_networks()
+    if not nets:
+        return None
+    real = [n for n in nets if not n['virtual'] and n['up']]
+    if not real:
+        real = [n for n in nets if not n['virtual']] or nets
+    return real[0]
+
+
+def scan_preferences():
+    data = _config()
+    return {
+        'auto_start': bool(data.get('scan_auto_start', True)),
+        'default_network': not (data.get('scan_host_network') or '').strip(),
+        'wifi_auto': bool(data.get('scan_wifi_auto', True)),
+    }
 
 
 def _addr_to_hosts(token):
@@ -712,23 +741,6 @@ def _wifi_swatch(colour, size=14):
     return bitmap
 
 
-def _decode_console(data):
-    if isinstance(data, str):
-        return data
-    if not data:
-        return ''
-    if sys_type == 'Windows':
-        encodings = ('utf-8', 'gbk', 'mbcs', 'cp437')
-    else:
-        encodings = ('utf-8',)
-    for encoding in encodings:
-        try:
-            return data.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return data.decode('utf-8', errors='replace')
-
-
 def _run_cmd_text(cmd, timeout=_WIFI_SCAN_TIMEOUT):
     proc = None
     try:
@@ -1045,80 +1057,403 @@ def _iwlist_wifi_scan(note):
     return []
 
 
-def _parse_netsh(out):
+_WIFI_HT40_5G = (38, 46, 54, 62, 102, 110, 118, 126, 134, 142, 151, 159)
+_WIFI_TLDS = ('com', 'cn', 'net', 'org')
+_WIFI_SSID_WORDS = ('ssid', 'wifi', 'wi-fi', 'wl', '5g', '2g', 'router', 'hotel', 'guest',
+                    'home', 'free')
+_NETSH_LABELS = (
+    ('auth', ('authentication', 'authentifizierung', 'authentification',
+              'autenticaci', 'autentica', '身份验证')),
+    ('encrypt', ('encryption', 'verschl', 'chiffrement', 'cifrado', 'criptografia', '加密')),
+    ('signal', ('signal', 'segnale', 'segno', 'signalstaerke', 'signaal', 'sinal', '信号')),
+    ('band', ('frequenzband', 'banda', 'bande', 'band', '波段', '频带')),
+    ('current', ('currentchannel', 'current channel', '当前信道')),
+    ('width', ('channelwidth', 'channel width', 'bandwidth', 'width', 'breite',
+               '信道宽度', '带宽')),
+    ('util', ('channelutilization', 'channel utilization', 'utilisation', 'auslastung',
+              'utilizacion', 'utiliza', '利用率')),
+    ('channel', ('channel', 'kanal', 'canal', '频道', '信道')),
+    ('radio', ('radiotype', 'radio type', 'funktyp', 'radiotyp', '无线电类型')),
+    ('stations', ('connectedstations', 'connected stations')),
+    ('capacity', ('mediumavailablecapacity', 'availablecapacity', 'kapazitaet', '可用容量')),
+    ('rates', ('basicrates', 'otherrates', 'rates', 'raten', 'debit', '速率')),
+    ('load', ('bssload', 'bss负载')))
+_NETSH_BSS_RE = re.compile(r'BSS(?:ID|\s*ID)\s*\d*\s*:\s*([0-9a-fA-F:]{17})', re.I)
+_NETSH_SSID_RE = re.compile(r'SSID\s*\d*\s*:\s*(.*)$', re.I)
+
+
+def _netsh_pair(line):
+    match = re.match(r'\s*([^:]+?)\s*:\s*(.*)$', line)
+    if not match:
+        return '', ''
+    return match.group(1).strip(), match.group(2).strip()
+
+
+def _netsh_word(text):
+    return re.sub(r'[\s\-_.]', '', text or '').lower()
+
+
+def _netsh_is_asymmetric_label(value):
+    value = (value or '').strip()
+    head = re.split(r'[A-Za-z0-9]', value, 1)[0]
+    return bool(head) and len(head) < len(value) and bool(re.search('[^\\x00-\\x7f]', head))
+
+
+def _netsh_localized_value(value):
+    value = (value or '').strip()
+    if _netsh_is_asymmetric_label(value):
+        return re.sub(r'^[^A-Za-z0-9]*[A-Za-z0-9]+', '', value).strip()
+    return value
+
+
+def _netsh_label(raw_key):
+    key = _netsh_word(raw_key)
+    if not key:
+        return ''
+    if 'utiliz' in key or '\u5229\u7528\u7387' in key:
+        return 'util'
+    for name, prefixes in _NETSH_LABELS:
+        for prefix in prefixes:
+            if key == prefix:
+                return name
+    if _netsh_is_asymmetric_label(raw_key):
+        for name, prefixes in _NETSH_LABELS:
+            for prefix in prefixes:
+                if _netsh_word(prefix) in key:
+                    return name
+    for name, prefixes in _NETSH_LABELS:
+        for prefix in prefixes:
+            if key.startswith(prefix):
+                return name
+    if re.search('[^\\x00-\\x7f]', key):
+        for name, prefixes in _NETSH_LABELS:
+            for prefix in prefixes:
+                if _netsh_word(prefix) in key:
+                    return name
+        return 'label'
+    return ''
+
+
+def _netsh_ssid_line(line):
+    match = _NETSH_SSID_RE.match(line)
+    if match:
+        return match.group(1).strip()
+    match = re.match(r'\s*([^\s:][^:]*?)\s*:\s*(\S.*)$', line)
+    if not match:
+        return None
+    label = match.group(1).strip().lower()
+    value = match.group(2).strip()
+    if not label or any(char in label for char in '()[]/=,%#'):
+        return None
+    if len(label) > 12 or len(value) > 32:
+        return None
+    if any(ord(char) > 127 for char in value) or value.count(' ') > 3:
+        return None
+    words = re.findall(r'[a-z0-9]+', label)
+    if not words:
+        return None
+    joined = ''.join(words)
+    if joined.isalpha() and len(words) == 1 and len(joined) <= 3:
+        if joined in _WIFI_SSID_WORDS or joined in _WIFI_TLDS or len(joined) == 1:
+            return value
+    if re.search(r'(?:^|[\s\-_.\d])(?:wi-?fi|5g|2\.4|ssid)(?:$|[\s\-_.\d])', label):
+        return value
+    return None
+
+
+def _netsh_header_lines(lines):
+    for index, line in enumerate(lines[:12]):
+        if _NETSH_SSID_RE.match(line):
+            return index
+        if _NETSH_BSS_RE.search(line):
+            return index
+        raw_key, _ = _netsh_pair(line)
+        if raw_key and not _NETSH_SSID_RE.match(line) and not re.search(r'\d\s*$', raw_key):
+            if _netsh_word(raw_key).startswith(('interface', 'name', 'schnittstelle')):
+                return index
+    return 0
+
+
+def _decode_netsh(data):
+    if isinstance(data, str):
+        return data
+    if not data:
+        return ''
+    blobs = [data]
+    if len(data) > 8 and data.count(b'\x00') * 4 >= len(data):
+        for encoding in ('utf-16-le', 'utf-16-be'):
+            try:
+                candidate = data.decode(encoding)
+            except (UnicodeError, LookupError):
+                continue
+            if 'SSID' in candidate or 'GHz' in candidate:
+                blobs.insert(0, candidate.encode('utf-8'))
+                break
+    for blob in blobs:
+        for encoding in ('utf-8-sig', 'utf-8', sys.getfilesystemencoding(), 'cp936',
+                         'gb18030', 'cp437'):
+            try:
+                return blob.decode(encoding)
+            except (UnicodeError, LookupError, TypeError):
+                continue
+    return data.decode('utf-8', errors='replace')
+
+
+def _decode_console(data):
+    if isinstance(data, str):
+        return data
+    if not data:
+        return ''
+    return _decode_netsh(data)
+
+
+def _netsh_normalize(out):
+    lines = [line.rstrip() for line in (out or '').splitlines()]
+    head = _netsh_header_lines(lines)
+    body = '\n'.join(lines[head:])
+    body = re.sub(r'(?im)^[^\r\n:]*\d[^\r\n:]*\u4e2a[^\r\n:]*\u7f51\u7edc[^\r\n]*$', '', body)
+    previous = None
+    while previous != body:
+        previous = body
+        body = _NETSH_NESTED_RE.sub(lambda match: match.group(1) + ': ', body)
+    return body
+
+
+def _netsh_pair(line):
+    match = re.match(r'\s*([^:]+?)\s*:\s*(.*)$', line)
+    if not match:
+        return '', ''
+    return match.group(1).strip(), match.group(2).strip()
+
+
+def _netsh_bss_field_line(line):
+    raw_key, value = _netsh_pair(line)
+    if not raw_key or not value:
+        return False
+    key = _netsh_word(raw_key)
+    if key.startswith('bssid'):
+        return False
+    return bool(_NETSH_PARENT_RE.match(key))
+
+
+def _netsh_key_for(line):
+    raw_key = _netsh_pair(line)[0].strip()
+    label = _netsh_label(raw_key)
+    if label:
+        return label
+    stripped = _NETSH_PARENT_RE.sub('', raw_key).strip()
+    if stripped and stripped != raw_key:
+        return _netsh_label(stripped)
+    return ''
+
+
+_NETSH_PARENT_RE = re.compile(
+    r'^(?:(?:bss|load|traffic|util)[a-z]*(?:\\d+)?)[\\s\\-\\u2013]*', re.I)
+_NETSH_NESTED_RE = re.compile(
+    r'(?m)^(\s{0,7}[^\s:][^:]*?)\s*$(?=\r?\n\s{8,}[^\s:][^:]*?\s*:\s*\S)')
+
+
+def _netsh_bss_center(band, channel, width):
+    if band != _WIFI_BAND_5 or not channel or width <= 20:
+        return _wifi_freq_for(channel, band)
+    second = channel + 4 if channel in _WIFI_HT40_5G else channel - 4
+    partner = _wifi_freq_for(second)
+    if _wifi_band(partner) != _WIFI_BAND_5:
+        return _wifi_freq_for(channel, band)
+    return partner
+
+
+def _netsh_band(freq, band_text=''):
+    band = _wifi_band(freq)
+    if band:
+        return band
+    if band_text:
+        value = band_text.replace(' ', '').lower()
+        if value.startswith('2.4'):
+            return _WIFI_BAND_24
+        if value.startswith('5'):
+            return _WIFI_BAND_5
+        if value.startswith('6'):
+            return _WIFI_BAND_6
+    return ''
+
+
+def _netsh_localized_value(value):
+    value = (value or '').strip()
+    head = re.split(r'[A-Za-z0-9]', value, 1)[0]
+    if head and re.search(r'[\u4e00-\u9fff]', head) and len(head) < len(value):
+        return value[len(head):].strip()
+    return value
+
+
+def _netsh_channel_values(value):
+    tokens = re.findall(r'\d+', value or '')
+    return [int(token) for token in tokens if 0 < int(token) <= 233]
+
+
+def _parse_netsh(out, in_use_bssids=()):
     networks = []
     ssid = ''
     auth = ''
     encrypt = ''
-    current = None
-    band = ''
-    channel = 0
-    for raw in out.splitlines():
+    bssid = ''
+    fields = {}
+    used = {_wifi_mac(value) for value in in_use_bssids if value}
+
+    def flush():
+        if not bssid:
+            return
+        channel = 0
+        for field in ('current', 'channel', 'fallback_channel'):
+            channels = _netsh_channel_values(fields.get(field, ''))
+            if channels:
+                channel = channels[0]
+                break
+        width = 20
+        match = re.search(r'(\d+)\s*MHz', fields.get('width', ''), re.I)
+        if match:
+            width = int(match.group(1))
+        percent = None
+        match = re.search(r'(\d+)', fields.get('signal', ''))
+        if match:
+            percent = int(match.group(1))
+        band = _netsh_band(0, fields.get('band', ''))
+        freq = _netsh_bss_center(band, channel, width)
+        band = _netsh_band(freq, fields.get('band', ''))
+        security = ' / '.join(value for value in (auth, encrypt)
+                              if value and value not in ('无', 'None', 'none', '--'))
+        if not security or '开放' in security or 'Open' in security:
+            security = '开放'
+        networks.append(_wifi_entry(
+            ssid or '(隐藏)', bssid, percent=percent, channel=channel,
+            freq=freq, width=width, security=security,
+            in_use=_wifi_mac(bssid) in used))
+
+    for raw in _netsh_normalize(out).splitlines():
         line = raw.strip()
         if not line:
             continue
-        match = re.match(r'SSID\s+\d+\s*:\s*(.*)$', line)
-        if match:
-            ssid = match.group(1).strip()
+        ssid_value = _netsh_ssid_line(line)
+        if ssid_value is not None:
+            flush()
+            ssid = ssid_value
             auth = ''
             encrypt = ''
-            current = None
-            band = ''
-            channel = 0
+            bssid = ''
+            fields = {}
             continue
-        match = re.match(r'BSS(?:ID| ID)\s+\d+\s*:\s*([0-9a-fA-F:]{17})', line, re.I)
+        match = _NETSH_BSS_RE.match(line)
         if match:
-            current = {
-                'ssid': ssid or '(隐藏)',
-                'bssid': match.group(1),
-                'auth': auth,
-                'encrypt': encrypt,
-                'band': band,
-                'channel': channel,
-            }
-            networks.append(current)
+            flush()
+            bssid = match.group(1)
+            fields = {}
             continue
-        if current is None:
-            match = re.match(r'(?:身份验证|Authentication)\s*:\s*(.*)$', line)
-            if match:
-                auth = match.group(1).strip()
-                continue
-            match = re.match(r'(?:加密|Encryption)\s*:\s*(.*)$', line)
-            if match:
-                encrypt = match.group(1).strip()
-                continue
+        match = re.match(r'([^:]+?)\s*:\s*(.*)$', line)
+        if not match:
             continue
-        match = re.match(r'(?:信号|Signal)\s*:\s*(\d+)\s*%', line)
-        if match:
-            current['percent'] = int(match.group(1))
+        raw_key = match.group(1).strip()
+        value = match.group(2).strip()
+        if _netsh_bss_field_line(line):
             continue
-        match = re.match(r'(?:信道|Channel)\s*:\s*(\d+)', line)
-        if match:
-            current['channel'] = int(match.group(1))
-            channel = current['channel']
+        label = _netsh_key_for(line)
+        if label == 'auth':
+            auth = value
+        elif label == 'encrypt':
+            encrypt = value
+        elif not bssid:
             continue
-        match = re.match(r'(?:频带|Band)\s*:\s*([\d.]+)\s*GHz', line)
-        if match:
-            current['band'] = f"{match.group(1)} GHz"
-            band = current['band']
-            continue
-    result = []
-    for item in networks:
-        security = ' / '.join(value for value in (item['auth'], item['encrypt']) if value)
-        if not security or '开放' in security or 'Open' in security:
-            security = '开放'
-        result.append(_wifi_entry(
-            item['ssid'], item['bssid'], percent=item.get('percent'),
-            channel=item['channel'], security=security,
-            freq=_wifi_freq_for(item['channel'], item['band'])))
-    return result
+        elif label == 'signal':
+            fields['signal'] = value
+        elif label == 'band':
+            fields['band'] = value
+        elif label == 'channel':
+            if _netsh_channel_values(value):
+                fields['channel'] = value
+        elif label == 'current':
+            if _netsh_channel_values(value):
+                fields['current'] = value
+        elif label == 'width':
+            fields['width'] = value
+        elif label == 'label':
+            if _wifi_band(value) or re.search(r'GHz', value, re.I):
+                fields.setdefault('band', value)
+            elif _netsh_channel_values(value) and not re.search(r'[A-Za-z]', value):
+                if re.search(r'幅|宽|width|MHz', raw_key, re.I) and re.search(r'MHz', value, re.I):
+                    fields['width'] = value
+                else:
+                    fields.setdefault('fallback_channel', value)
+    flush()
+    return networks
 
 
-def _windows_wifi_scan():
-    code, out, err = _run_cmd_text(['netsh', 'wlan', 'show', 'networks', 'mode=bssid'])
+def _netsh_interfaces(out=None):
+    if out is None:
+        code, out, _ = _run_cmd_text(['netsh', 'wlan', 'show', 'networks'], timeout=10)
+        if code != 0:
+            return []
+    names = []
+    for index, line in enumerate((out or '').splitlines()):
+        if index > 16:
+            break
+        raw_key, value = _netsh_pair(line)
+        key = _netsh_word(raw_key)
+        if not key or re.search(r'\d\s*$', raw_key):
+            continue
+        if not key.startswith(('interface', 'name', 'schnittstelle')):
+            continue
+        value = value.strip()
+        if value and value not in names:
+            names.append(value)
+    return names
+
+
+def _netsh_in_use_bssids():
+    code, out, _ = _run_cmd_text(['netsh', 'wlan', 'show', 'interfaces'], timeout=10)
     if code != 0:
-        raise RuntimeError((err or out).strip() or f'netsh 退出码 {code}')
-    return _parse_netsh(out)
+        return [], []
+    names = []
+    bssids = []
+    for raw in _netsh_normalize(out).splitlines():
+        line = raw.strip()
+        match = re.match(r'(?:Name|名称)\s*:\s*(.*)$', line, re.I)
+        if match and match.group(1).strip():
+            value = _netsh_localized_value(match.group(1).strip())
+            if value and value not in names:
+                names.append(value)
+            continue
+        match = re.match(r'BSSID\s*:\s*([0-9a-fA-F:]{17})', line, re.I)
+        if match:
+            bssids.append(match.group(1))
+    return names, bssids
+
+
+def _windows_wifi_scan(note=None, interface=None):
+    names, bssids = _netsh_in_use_bssids()
+    if interface is None and names:
+        interface = names[0]
+    cmds = []
+    if interface:
+        cmds.append(['netsh', 'wlan', 'show', 'networks', 'mode=bssid', 'interface=' + interface])
+    cmds.append(['netsh', 'wlan', 'show', 'networks', 'mode=bssid'])
+    networks = []
+    errors = []
+    last_out = ''
+    for cmd in cmds:
+        code, out, err = _run_cmd_text(cmd)
+        if code != 0:
+            errors.append((err or out).strip() or f'netsh 退出码 {code}')
+            if note:
+                note(f"netsh 扫描失败: {errors[-1]}")
+            continue
+        last_out = out
+        found = _parse_netsh(out, bssids)
+        if found and not networks:
+            networks = found
+            if interface:
+                break
+    if not networks and errors:
+        raise RuntimeError(errors[0])
+    return networks, _netsh_interfaces(last_out)
 
 
 def _linux_wifi_scan(note):
@@ -1147,6 +1482,40 @@ def _linux_wifi_scan(note):
     return []
 
 
+def has_wifi_hardware():
+    if sys_type == 'Windows':
+        return True
+    return bool(_wifi_ifaces())
+
+
+def _windows_wifi_networks(note):
+    names, _ = _netsh_in_use_bssids()
+    errors = []
+    try:
+        networks, interfaces = _windows_wifi_scan(note)
+    except Exception as e:
+        networks, interfaces = [], []
+        errors.append(str(e))
+    if networks:
+        used = interfaces or names
+        if used and note:
+            note(f'使用无线接口 {used[0]} 扫描到 {len(networks)} 个网络')
+        return networks
+    for name in interfaces or names:
+        try:
+            networks, _ = _windows_wifi_scan(note, name)
+        except Exception as e:
+            errors.append(str(e))
+            continue
+        if networks:
+            if note:
+                note(f'使用无线接口 {name} 扫描到 {len(networks)} 个网络')
+            return networks
+    if errors and not interfaces and not names:
+        raise RuntimeError(errors[0])
+    return []
+
+
 def wifi_scan(log=None):
     notes = []
 
@@ -1156,7 +1525,7 @@ def wifi_scan(log=None):
             log(text)
 
     if sys_type == 'Windows':
-        networks = _windows_wifi_scan()
+        networks = _windows_wifi_networks(note)
     else:
         networks = _linux_wifi_scan(note)
     result = _finalize_wifi(networks)
@@ -1168,9 +1537,12 @@ def wifi_scan(log=None):
         if count_6:
             summary += f"，6 GHz {count_6}"
         note(summary + "）")
+        missing = sum(1 for net in result if not net.get('channel'))
+        if missing:
+            note(f"{missing} 个网络未返回信道信息")
         if count_6:
             note('6 GHz 网络仅显示在列表中，未绘制信道图')
-    elif sys_type != 'Windows':
+    else:
         note('未扫描到 WiFi 网络，确认无线网卡已启用且靠近路由器')
     return result, notes
 
@@ -1405,7 +1777,15 @@ class _ScanPanel(wx.Panel):
         self._stop_flusher()
         self._flush_rows()
         self.progress.SetRatio(self.done / self.total if self.total else 0)
+        self._stop_summary()
+
+    def _stop_summary(self):
         self.status.SetLabel(f"已停止 · {self.done}/{self.total}")
+
+    def auto_start(self):
+        if self.running:
+            return
+        self._on_start(None)
 
     def _build_list(self, sizer, extra_style=0):
         self._list_ctrl = wx.ListCtrl(self, style=wx.LC_REPORT | extra_style)
@@ -1880,6 +2260,40 @@ class HostDiscoveryPanel(_ScanPanel):
         self.stop_btn.Bind(wx.EVT_BUTTON, self._on_stop)
         self._list_ctrl.Bind(wx.EVT_LIST_ITEM_RIGHT_CLICK, self._on_copy)
         self._update_arp_hint()
+        self._fill_default_network()
+
+    def _fill_default_network(self):
+        if self.target_text.GetValue().strip():
+            return
+        net = default_network()
+        if net:
+            self.target_text.SetValue(net['network'])
+            self.status.SetLabel(f"默认网段 {net['network']}  ({net['iface']})")
+        else:
+            self.status.SetLabel("未探测到可用网段，可手动填写")
+
+    def _default_network_text(self):
+        net = default_network()
+        return net['network'] if net else ''
+
+    def _stop_summary(self):
+        self.status.SetLabel(f"已停止 · {self.done}/{self.total}")
+
+    def auto_start(self):
+        if self.running:
+            return
+        self.stopping.clear()
+        if self._stop_watch is not None:
+            self._stop_watch.Stop()
+        self._reset_progress(0)
+        self._progress_update(0, 0, 0)
+        self._set_running(True)
+        try:
+            self._run(interactive=False)
+        except Exception as e:
+            logging.error(f"自动扫描启动失败: {e}")
+            self.log(f"自动扫描启动失败: {e}")
+            self._set_running(False)
 
     def _update_arp_hint(self):
         if not scapy_available():
@@ -1943,8 +2357,12 @@ class HostDiscoveryPanel(_ScanPanel):
         if self.send_to_ports_cb:
             self.send_to_ports_cb(self._unique_ips(ips))
 
-    def _run(self):
+    def _run(self, interactive=True):
         target_text = self.target_text.GetValue().strip()
+        if not target_text and not interactive:
+            target_text = self._default_network_text()
+            if target_text:
+                self.target_text.SetValue(target_text)
         if not target_text:
             self.status.SetLabel("请先填写网段")
             self._set_running(False)
@@ -1952,13 +2370,24 @@ class HostDiscoveryPanel(_ScanPanel):
         try:
             hosts = parse_targets(target_text)
         except ValueError as e:
-            wx.MessageBox(str(e), "提示", wx.OK | wx.ICON_INFORMATION, self)
+            if interactive:
+                wx.MessageBox(str(e), "提示", wx.OK | wx.ICON_INFORMATION, self)
+            else:
+                self.log(f"自动扫描跳过：网段无效（{e}）")
             self._set_running(False)
             return
-        if len(hosts) > 256 and not confirm_scope(self):
-            self.status.SetLabel("已取消")
-            self._set_running(False)
-            return
+        if interactive:
+            if len(hosts) > 256 and not confirm_scope(self):
+                self.status.SetLabel("已取消")
+                self._set_running(False)
+                return
+        else:
+            if len(hosts) > _MAX_AUTO_HOSTS:
+                self.log(f"自动扫描跳过：网段包含 {len(hosts)} 个地址，超过上限 {_MAX_AUTO_HOSTS}")
+                self.status.SetLabel("自动扫描已跳过")
+                self._set_running(False)
+                return
+            self.log(f"自动扫描 {len(hosts)} 个主机：{target_text}")
         opts = {
             'hosts': hosts,
             'timeout': self.timeout_spin.GetValue(),
@@ -2528,6 +2957,23 @@ class WifiScanPanel(_ScanPanel):
             logging.error(f"提权重启失败: {e}")
             self.log(f"提权重启失败: {e}")
 
+    def _stop_summary(self):
+        self.status.SetLabel(f"已停止 · {self.done}/{self.total}")
+
+    def auto_start(self):
+        if self.running:
+            return
+        self.stopping.clear()
+        self._reset_progress(0)
+        self._progress_update(0, 0, 0)
+        self._set_running(True)
+        try:
+            self._run()
+        except Exception as e:
+            logging.error(f"自动扫描失败: {e}")
+            self.log(f"自动扫描失败: {e}")
+            self._set_running(False)
+
     def _on_clear(self, event):
         super()._on_clear(event)
         self.chart.SetNetworks([])
@@ -2697,4 +3143,20 @@ def build_panels(host_container, port_container, wifi_container):
     host_panel.send_to_ports_cb = send_to_ports
     port_panel.send_to_hosts_cb = send_to_hosts
     host_panel.bind_book = bind
+
+    def auto_scan():
+        prefs = scan_preferences()
+        if not prefs['auto_start']:
+            return
+        wx.CallLater(300, host_panel.auto_start)
+        try:
+            available = has_wifi_hardware()
+        except Exception:
+            available = False
+        if prefs['wifi_auto'] and available:
+            wx.CallLater(800, wifi_panel.auto_start)
+        elif prefs['wifi_auto']:
+            logging.info("未检测到无线网卡，跳过自动 WiFi 扫描")
+
+    wx.CallLater(600, auto_scan)
     return host_panel, port_panel, wifi_panel
